@@ -81,6 +81,27 @@ def test_idle_parent_can_still_have_native_active_children(arbiter):
     assert arb.panes["%8"].active_agent_count == 1
 
 
+def test_claude_external_workers_survive_parent_hooks_and_clear_independently(arbiter, monkeypatch):
+    mod, arb, evidence, writes, _ = arbiter
+    monkeypatch.setattr(mod.TmuxWriter, "refresh_window", lambda pane_id: None)
+    evidence["%8"].update(provider="claude", source="claude-session", state="idle",
+                          external_worker_count=1)
+    arb.reconcile_lifecycle()
+    assert writes[-1].state_name == "idle"
+    assert writes[-1].active_agent_count == 1
+    arb.apply_event("SubagentStart", "%8", {"session_id": "thread"})
+    assert writes[-1].active_agent_count == 1
+    assert writes[-1].subagent_depth == 1
+    evidence["%8"]["external_worker_count"] = 0
+    assert arb.reconcile_lifecycle() == 1
+    assert writes[-1].active_agent_count == 0
+    assert writes[-1].subagent_depth == 1
+    assert writes[-1].state_name == "agents"
+    arb.apply_event("SubagentStop", "%8", {"session_id": "thread"})
+    assert writes[-1].state_name == "working"
+    assert writes[-1].subagent_depth == 0
+
+
 def test_actual_completion_is_unread_until_viewed(arbiter):
     _, arb, evidence, _, _ = arbiter
     arb.reconcile_lifecycle()

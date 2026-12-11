@@ -13,7 +13,10 @@ from pathlib import Path
 import re
 
 
-ENV_KEYS = {"TMUX", "TMUX_PANE", "CODEX_HOME", "PI_CODING_AGENT_DIR", "OMP_CODING_AGENT_DIR"}
+ENV_KEYS = {"TMUX", "TMUX_PANE", "CODEX_HOME", "PI_CODING_AGENT_DIR", "OMP_CODING_AGENT_DIR",
+            "CLAUDE_PID", "CLAUDE_CODE_SESSION_ID"}
+WORKER_COMMANDS = {("codex-worker", "_run"), ("telus-worker", "run"),
+                   ("harness-worker", "_run")}
 MAX_READ = 512 * 1024
 MAX_LINE = 256 * 1024
 
@@ -28,6 +31,7 @@ class Process:
     cwd: str = ""
     environment: dict[str, str] = field(default_factory=dict)
     exe: str = ""
+    worker: bool = False
 
 
 def read_processes(proc_root: Path = Path("/proc")) -> dict[int, Process]:
@@ -45,16 +49,24 @@ def read_processes(proc_root: Path = Path("/proc")) -> dict[int, Process]:
             comm = raw[raw.index("(") + 1:end]
             process = Process(int(directory.name), int(fields[1]), fields[19], comm)
             result[process.pid] = process
-            # Only harness candidates need args/environment. Wrapper ancestry
-            # needs just pid/ppid, including nested bubblewrap PID namespaces.
-            if comm in {"claude", "pi", "omp", "codex", "node", "bun"}:
+            # Detached workers retain the environment of Claude's Bash tool
+            # even after their launcher's original process ancestry is gone.
+            if comm.startswith("python"):
+                with (directory / "cmdline").open("rb") as stream:
+                    command = stream.read(4096).split(b"\0", 3)
+                if len(command) >= 4:
+                    script, action = (part.decode(errors="replace") for part in command[1:3])
+                    process.worker = (Path(script).name, action) in WORKER_COMMANDS
+            harness = comm in {"claude", "pi", "omp", "codex", "node", "bun"}
+            if harness:
                 process.args = tuple(x.decode(errors="replace") for x in
                     (directory / "cmdline").read_bytes()[:MAX_READ].split(b"\0") if x)
+                process.cwd = str((directory / "cwd").readlink())
+                process.exe = str((directory / "exe").readlink())
+            if harness or process.worker:
                 environment = (directory / "environ").read_bytes()[:MAX_READ]
                 process.environment = {k: v for x in environment.decode(errors="replace").split("\0")
                     if "=" in x for k, v in [x.split("=", 1)] if k in ENV_KEYS}
-                process.cwd = str((directory / "cwd").readlink())
-                process.exe = str((directory / "exe").readlink())
         except (OSError, ValueError, IndexError):
             continue  # Process exited while its metadata was being sampled.
     return result
@@ -203,6 +215,7 @@ class Collector:
 
     def poll(self, panes: dict, processes: dict[int, Process] | None = None) -> dict:
         processes = read_processes(self.proc_root) if processes is None else processes
+        workers = [process for process in processes.values() if process.worker]
         result = {}
         live_keys = set()
         for pane, metadata in panes.items():
@@ -222,6 +235,16 @@ class Collector:
             try:
                 if provider == "claude":
                     row.update(self._claude(process, pane))
+                    tmux = process.environment.get("TMUX")
+                    if row["session_id"] and tmux:
+                        row["external_worker_count"] = sum(
+                            worker.environment.get("CLAUDE_PID") == str(process.pid)
+                            and worker.environment.get("CLAUDE_CODE_SESSION_ID") == row["session_id"]
+                            and worker.environment.get("TMUX_PANE") == pane
+                            and worker.environment.get("TMUX") == tmux
+                            and int(worker.start) >= int(process.start)
+                            for worker in workers
+                        )
                 else:
                     native = self._native(process, provider)
                     if native:

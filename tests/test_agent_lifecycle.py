@@ -95,6 +95,44 @@ def test_outer_harness_owns_pane_instead_of_its_agent_child(environment):
     assert collector.poll({"%4": {"pid": 11}}, processes)["%4"]["provider"] == "claude"
 
 
+@pytest.mark.parametrize("script,action,recognized", [
+    ("codex-worker", "_run", True), ("telus-worker", "run", True),
+    ("harness-worker", "_run", True), ("codex-worker", "wait", False),
+    ("harness-worker", "start", False), ("other.py", "_run", False),
+])
+def test_read_processes_recognizes_worker_supervisors(environment, script, action, recognized):
+    collector, _, _ = environment
+    directory = collector.proc_root / "20"
+    directory.mkdir()
+    fields = ["S", "1"] + ["0"] * 17 + ["200"]
+    (directory / "stat").write_text("20 (python3) " + " ".join(fields))
+    (directory / "cmdline").write_bytes(f"python3\0/launchers/{script}\0{action}\0".encode())
+    (directory / "environ").write_bytes(b"CLAUDE_PID=12\0CLAUDE_CODE_SESSION_ID=session-one\0TMUX_PANE=%4\0")
+    worker = module.read_processes(collector.proc_root)[20]
+    assert worker.worker is recognized
+    assert worker.environment.get("CLAUDE_PID") == ("12" if recognized else None)
+
+
+def test_detached_workers_belong_to_the_exact_live_claude_execution(environment):
+    collector, process, processes = environment
+    claude_record(collector, process)
+    process.environment["TMUX"] = "/tmp/tmux-test/persist,88,0"
+    owner = {"TMUX": process.environment["TMUX"], "TMUX_PANE": "%4",
+             "CLAUDE_PID": "12", "CLAUDE_CODE_SESSION_ID": "session-one"}
+    for pid, changes in enumerate(({}, {}, {"TMUX_PANE": "%5"}, {"CLAUDE_PID": "98"},
+                                   {"CLAUDE_CODE_SESSION_ID": "old-session"},
+                                   {"TMUX": "/tmp/tmux-test/other,89,0"}, {}), 20):
+        start = "90" if pid == 26 else "200"
+        processes[pid] = module.Process(pid, 1, start, "python3",
+                                       environment=owner | changes, worker=True)
+    panes = {"%4": {"pid": 11}}
+    assert collector.poll(panes, processes)["%4"]["external_worker_count"] == 2
+    del processes[20]
+    assert collector.poll(panes, processes)["%4"]["external_worker_count"] == 1
+    del processes[21]
+    assert collector.poll(panes, processes)["%4"]["external_worker_count"] == 0
+
+
 def session(path, messages, cwd="/project"):
     path.parent.mkdir(parents=True, exist_ok=True)
     records = [{"type": "session", "id": "pi-session", "cwd": cwd, "timestamp": "2026-11-03T10:00:00Z"}]

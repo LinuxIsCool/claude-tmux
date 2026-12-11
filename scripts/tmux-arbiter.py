@@ -1049,7 +1049,7 @@ class PaneState:
     window_name: str = ""    # cached tmux window name (queried on SessionStart)
     focus_signals: list = field(default_factory=list)  # list of FocusSignal dicts for persistence
     provider: str = "claude"  # event adapter that owns lifecycle semantics
-    active_agent_count: int = 0  # Codex subagents are an orthogonal decoration
+    active_agent_count: int = 0  # Codex subagents or Claude's external workers
     lifecycle_source: str = ""  # process-bound native lifecycle reader
     lifecycle_identity: str = ""  # PID/start/session, protects pane reuse
     lifecycle_unread: bool = False  # survives temporary native-reader failure
@@ -1941,6 +1941,9 @@ class TmuxArbiter:
 
         # Apply transition
         now = time.time()
+        active_agent_count = new_depth if provider == "codex" else 0
+        if provider == "claude" and prev and prev.provider == provider:
+            active_agent_count = prev.active_agent_count
         new_state = PaneState(
             pane_id=pane_id,
             state_name=state_name,
@@ -1960,7 +1963,7 @@ class TmuxArbiter:
             window_name=cached_window,
             focus_signals=[asdict(s) for s in self.focus._signals.get(pane_id, {}).values()],
             provider=provider,
-            active_agent_count=new_depth if provider == "codex" else 0,
+            active_agent_count=active_agent_count,
             lifecycle_source=prev.lifecycle_source if prev else "",
             lifecycle_identity=prev.lifecycle_identity if prev else "",
             lifecycle_unread=state_name == "unread",
@@ -2143,6 +2146,8 @@ class TmuxArbiter:
             if provider == "codex" and "child_count_known" in evidence:
                 active_agent_count = (max(0, int(evidence.get("active_agent_count", 0)))
                                       if evidence["child_count_known"] else 0)
+            elif provider == "claude":
+                active_agent_count = evidence.get("external_worker_count", 0)
             if (prev and prev.state_name == state and prev.lifecycle_identity == identity
                     and prev.provider == provider
                     and prev.lifecycle_source == source and prev.color == color and prev.glyph == glyph
@@ -2157,7 +2162,8 @@ class TmuxArbiter:
                                lifecycle_unread=(state == "unread" or (same_execution
                                    and state == "unknown" and prev.lifecycle_unread and pane_id != focused)),
                                event_history=history,
-                               subagent_depth=prev.subagent_depth if state == "working" and same_execution else 0,
+                               subagent_depth=prev.subagent_depth if same_execution
+                                   and state in ("working", prev.state_name) else 0,
                                active_agent_count=active_agent_count)
             else:
                 pane = PaneState(pane_id, state, color, glyph,
